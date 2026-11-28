@@ -1,0 +1,4 @@
+PyInstaller
+Pillow
+numpy
+opencv-python

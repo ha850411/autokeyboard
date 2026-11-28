@@ -287,8 +287,8 @@ RECAPTCHA_FOCUS_ROI = (0.06, 0.04, 0.94, 0.98)
 RECAPTCHA_FOCUS_STABLE_SECONDS = 0.3
 RECAPTCHA_ALLOWED_WINDOW_TITLES = ("MapleStory Worlds",)
 WINDOW_EVENT_POLL_INTERVAL_MS = 50
-RUNNING_OVERLAY_OFFSET_X = 8
-RUNNING_OVERLAY_OFFSET_Y = 8
+RUNNING_OVERLAY_DEFAULT_X = 8
+RUNNING_OVERLAY_DEFAULT_Y = 8
 RUNNING_OVERLAY_ALPHA = 0.72
 RUNNING_OVERLAY_MIN_ALPHA = 0.2
 RUNNING_OVERLAY_MAX_ALPHA = 1.0
@@ -418,6 +418,44 @@ KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_EXTENDEDKEY = 0x0001
 MAPVK_VK_TO_VSC = 0
 HOLD_REPEAT_MS = 35
+
+WinDWORD = ctypes.c_uint32
+WinWORD = ctypes.c_uint16
+WinLONG = ctypes.c_int32
+WinULONG_PTR = ctypes.c_size_t
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", WinWORD),
+        ("wScan", WinWORD),
+        ("dwFlags", WinDWORD),
+        ("time", WinDWORD),
+        ("dwExtraInfo", WinULONG_PTR),
+    ]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", WinLONG),
+        ("dy", WinLONG),
+        ("mouseData", WinDWORD),
+        ("dwFlags", WinDWORD),
+        ("time", WinDWORD),
+        ("dwExtraInfo", WinULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", WinDWORD), ("wParamL", WinWORD), ("wParamH", WinWORD)]
+
+
+class INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", WinDWORD), ("union", INPUTUNION)]
 
 ACTION_KEY_DOWN = "key_down"
 ACTION_DELAY = "delay"
@@ -826,28 +864,22 @@ class WindowsKeyboard:
         self._send_lock = threading.Lock()
 
     def key_down(self, action: KeyAction) -> None:
-        for modifier in action.modifiers:
-            self._send_vk(modifier, True)
-        self._send_vk(action.vk, True)
+        self.key_down_many([action])
 
     def key_up(self, action: KeyAction) -> None:
-        self._send_vk(action.vk, False)
-        for modifier in reversed(action.modifiers):
-            self._send_vk(modifier, False)
+        self.key_up_many([action])
 
     def key_down_many(self, actions: list[KeyAction]) -> None:
         modifiers = unique_preserve_order(modifier for action in actions for modifier in action.modifiers)
-        for modifier in modifiers:
-            self._send_vk(modifier, True)
-        for action in actions:
-            self._send_vk(action.vk, True)
+        inputs = [self._keyboard_input(modifier, True) for modifier in modifiers]
+        inputs.extend(self._keyboard_input(action.vk, True) for action in actions)
+        self._send_inputs(inputs)
 
     def key_up_many(self, actions: list[KeyAction]) -> None:
         modifiers = unique_preserve_order(modifier for action in actions for modifier in action.modifiers)
-        for action in reversed(actions):
-            self._send_vk(action.vk, False)
-        for modifier in reversed(modifiers):
-            self._send_vk(modifier, False)
+        inputs = [self._keyboard_input(action.vk, False) for action in reversed(actions)]
+        inputs.extend(self._keyboard_input(modifier, False) for modifier in reversed(modifiers))
+        self._send_inputs(inputs)
 
     def press(self, action: KeyAction, press_ms: int, stop_event: threading.Event) -> bool:
         pressed: list[int] = []
@@ -879,58 +911,25 @@ class WindowsKeyboard:
                     pass
 
     def _send_vk(self, vk: int, is_down: bool) -> None:
+        self._send_inputs([self._keyboard_input(vk, is_down)])
+
+    def _keyboard_input(self, vk: int, is_down: bool) -> INPUT:
         scan = user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
         flags = 0 if is_down else KEYEVENTF_KEYUP
         if vk in EXTENDED_KEYS:
             flags |= KEYEVENTF_EXTENDEDKEY
 
-        extra_info = ctypes.c_ulong(0)
+        keyboard_input = KEYBDINPUT(vk, scan, flags, 0, 0)
+        return INPUT(INPUT_KEYBOARD, INPUTUNION(ki=keyboard_input))
 
-        class KeyBdInput(ctypes.Structure):
-            _fields_ = [
-                ("wVk", ctypes.c_ushort),
-                ("wScan", ctypes.c_ushort),
-                ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong),
-                ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-            ]
+    def _send_inputs(self, inputs: list[INPUT]) -> None:
+        if not inputs:
+            return
 
-        class HardwareInput(ctypes.Structure):
-            _fields_ = [
-                ("uMsg", ctypes.c_ulong),
-                ("wParamL", ctypes.c_short),
-                ("wParamH", ctypes.c_ushort),
-            ]
-
-        class MouseInput(ctypes.Structure):
-            _fields_ = [
-                ("dx", ctypes.c_long),
-                ("dy", ctypes.c_long),
-                ("mouseData", ctypes.c_ulong),
-                ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong),
-                ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-            ]
-
-        class InputUnion(ctypes.Union):
-            _fields_ = [
-                ("ki", KeyBdInput),
-                ("mi", MouseInput),
-                ("hi", HardwareInput),
-            ]
-
-        class Input(ctypes.Structure):
-            _fields_ = [
-                ("type", ctypes.c_ulong),
-                ("union", InputUnion),
-            ]
-
-        keyboard_input = KeyBdInput(vk, scan, flags, 0, ctypes.pointer(extra_info))
-        input_struct = Input(INPUT_KEYBOARD, InputUnion(ki=keyboard_input))
-
+        input_array = (INPUT * len(inputs))(*inputs)
         with self._send_lock:
-            sent = user32.SendInput(1, ctypes.byref(input_struct), ctypes.sizeof(input_struct))
-        if sent != 1:
+            sent = user32.SendInput(len(inputs), ctypes.byref(input_array), ctypes.sizeof(INPUT))
+        if sent != len(inputs):
             raise ctypes.WinError(ctypes.get_last_error())
 
 
@@ -1263,6 +1262,8 @@ class RecaptchaMonitorSettings:
 class RunningOverlaySettings:
     enabled: bool = True
     opacity: float = RUNNING_OVERLAY_ALPHA
+    x: int = RUNNING_OVERLAY_DEFAULT_X
+    y: int = RUNNING_OVERLAY_DEFAULT_Y
 
 
 @dataclass
@@ -1370,6 +1371,8 @@ def load_running_overlay_settings() -> RunningOverlaySettings:
         return RunningOverlaySettings(
             enabled=bool(data.get("enabled", True)),
             opacity=clamp_running_overlay_opacity(data.get("opacity", RUNNING_OVERLAY_ALPHA)),
+            x=int(data.get("x", RUNNING_OVERLAY_DEFAULT_X)),
+            y=int(data.get("y", RUNNING_OVERLAY_DEFAULT_Y)),
         )
     except Exception:
         return RunningOverlaySettings()
@@ -1379,6 +1382,8 @@ def save_running_overlay_settings(settings: RunningOverlaySettings) -> None:
     data = {
         "enabled": bool(settings.enabled),
         "opacity": clamp_running_overlay_opacity(settings.opacity),
+        "x": int(settings.x),
+        "y": int(settings.y),
     }
     RUNNING_OVERLAY_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     RUNNING_OVERLAY_CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2141,12 +2146,23 @@ class ImageTemplateMatcher:
         if pixels.size == 0:
             return False
 
-        red = pixels[:, :, 0].astype(np.int16)
-        green = pixels[:, :, 1].astype(np.int16)
-        blue = pixels[:, :, 2].astype(np.int16)
+        red = pixels[:, :, 0]
+        green = pixels[:, :, 1]
+        blue = pixels[:, :, 2]
         bright_pixels = (red > 210) & (green > 210) & (blue > 210)
-        button_blue_pixels = (blue > 140) & (green > 70) & (green < 210) & (red < 140) & ((blue - red) > 45)
-        saturated_pixels = (np.maximum.reduce((red, green, blue)) - np.minimum.reduce((red, green, blue))) > 70
+        blue_red_difference = blue.astype(np.int16) - red.astype(np.int16)
+        button_blue_pixels = (
+            (blue > 140)
+            & (green > 70)
+            & (green < 210)
+            & (red < 140)
+            & (blue_red_difference > 45)
+        )
+        channel_range = (
+            np.maximum.reduce((red, green, blue)).astype(np.int16)
+            - np.minimum.reduce((red, green, blue)).astype(np.int16)
+        )
+        saturated_pixels = channel_range > 70
         area = screenshot.width * screenshot.height
         min_bright_pixels = max(80, int(area * 0.0004))
         min_blue_pixels = max(24, int(area * 0.00015))
@@ -2790,6 +2806,7 @@ class RecaptchaMonitor:
         self._settings = RecaptchaMonitorSettings()
         self._settings_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._settings_changed = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_error = ""
         self._last_error_at = 0.0
@@ -2812,49 +2829,54 @@ class RecaptchaMonitor:
         )
         with self._settings_lock:
             self._settings = normalized
+        self._settings_changed.set()
 
     def close(self) -> None:
         self._stop_event.set()
+        self._settings_changed.set()
         if self._thread is not None:
             self._thread.join(timeout=1)
 
     def _run(self) -> None:
-        try:
-            capture = FocusedWindowCapture(excluded_pid=self._excluded_pid)
-            matcher = LieDetectionMatcher(RECAPTCHA_TEMPLATE_PATH)
-            matcher.warm_up()
-        except Exception as exc:
-            self._publish("error", f"測謊偵測無法啟動：{exc}")
-            return
-
         self._publish("ready", "測謊偵測已啟動。")
+        capture: FocusedWindowCapture | None = None
+        matcher: LieDetectionMatcher | None = None
         while not self._stop_event.is_set():
-            started_at = time.monotonic()
-            scan_interval = RECAPTCHA_SCAN_INTERVAL_SECONDS
+            self._settings_changed.clear()
             settings = self._settings_snapshot()
             recipient = discord_recipient_for_name(settings.recipient_name)
-            if settings.enabled and recipient is not None:
-                try:
-                    screenshot = capture.capture(only_allowed_window=settings.only_maplestory_window)
-                    result = matcher.analyze(screenshot) if screenshot is not None else ImageMatchResult(
-                        matched=False,
-                        has_features=False,
-                    )
-                    matched = result.matched
-                    if matched:
-                        scan_interval = RECAPTCHA_FEATURE_SCAN_INTERVAL_SECONDS
-                    elif result.has_features:
-                        scan_interval = RECAPTCHA_UNMATCHED_FEATURE_SCAN_INTERVAL_SECONDS
-                    if matched and self._is_confirmed_match():
-                        self._publish_detected()
-                        self._queue_detected_notification(recipient.webhook_url, recipient.user_id, screenshot)
-                    elif not matched:
-                        self._reset_match_confirmation()
-                except Exception as exc:
-                    self._publish_error(f"測謊偵測錯誤：{exc}")
+            if not settings.enabled or recipient is None:
+                if self._match_started_at is not None:
+                    self._reset_match_confirmation()
+                self._settings_changed.wait()
+                continue
 
-            else:
-                self._reset_match_confirmation()
+            started_at = time.monotonic()
+            scan_interval = RECAPTCHA_SCAN_INTERVAL_SECONDS
+            try:
+                if capture is None:
+                    capture = FocusedWindowCapture(excluded_pid=self._excluded_pid)
+                if matcher is None:
+                    matcher = LieDetectionMatcher(RECAPTCHA_TEMPLATE_PATH)
+                    matcher.warm_up()
+
+                screenshot = capture.capture(only_allowed_window=settings.only_maplestory_window)
+                result = matcher.analyze(screenshot) if screenshot is not None else ImageMatchResult(
+                    matched=False,
+                    has_features=False,
+                )
+                matched = result.matched
+                if matched:
+                    scan_interval = RECAPTCHA_FEATURE_SCAN_INTERVAL_SECONDS
+                elif result.has_features:
+                    scan_interval = RECAPTCHA_UNMATCHED_FEATURE_SCAN_INTERVAL_SECONDS
+                if matched and self._is_confirmed_match():
+                    self._publish_detected()
+                    self._queue_detected_notification(recipient.webhook_url, recipient.user_id, screenshot)
+                elif not matched:
+                    self._reset_match_confirmation()
+            except Exception as exc:
+                self._publish_error(f"測謊偵測錯誤：{exc}")
 
             elapsed = time.monotonic() - started_at
             self._stop_event.wait(max(0.05, scan_interval - elapsed))
@@ -3373,13 +3395,13 @@ class RunningScriptsOverlay:
             self.hide()
             return
 
+        bounds = bounds or self._virtual_screen_bounds()
         self._drag_bounds = bounds
         width, height = self._set_text(text)
         x, y = self._clamp_position(x, y, width, height, bounds)
-        geometry = f"{width}x{height}+{x}+{y}"
+        geometry = f"{width}x{height}{x:+d}{y:+d}"
         if geometry != self._last_geometry:
-            self._window.geometry(geometry)
-            self._window.update_idletasks()
+            self._set_window_geometry(width, height, x, y)
             self._last_geometry = geometry
             self._configure_window_style()
             self._apply_rounded_region(width, height)
@@ -3487,13 +3509,43 @@ class RunningScriptsOverlay:
         y = self._drag_start_window[1] + dy
         width, height = self._content_size
         x, y = self._clamp_position(x, y, width, height, self._drag_bounds)
-        geometry = f"{width}x{height}+{x}+{y}"
+        geometry = f"{width}x{height}{x:+d}{y:+d}"
         if geometry != self._last_geometry:
-            self._window.geometry(geometry)
+            self._set_window_geometry(width, height, x, y)
             self._last_geometry = geometry
         if self._on_moved is not None:
             self._on_moved(x, y)
         return "break"
+
+    def _set_window_geometry(self, width: int, height: int, x: int, y: int) -> None:
+        if user32 is None:
+            self._window.geometry(f"{width}x{height}{x:+d}{y:+d}")
+            return
+
+        self._window.geometry(f"{width}x{height}")
+        self._window.update_idletasks()
+        try:
+            user32.SetWindowPos.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            )
+            user32.SetWindowPos.restype = ctypes.c_bool
+            user32.SetWindowPos(
+                self._top_level_hwnd(),
+                ctypes.c_void_p(-1),
+                x,
+                y,
+                width,
+                height,
+                0x0010,
+            )
+        except Exception:
+            self._window.geometry(f"{width}x{height}{x:+d}{y:+d}")
 
     def _finish_drag(self, event: tk.Event) -> str:
         if self._on_moved is not None and self._window.winfo_viewable():
@@ -3518,6 +3570,26 @@ class RunningScriptsOverlay:
         max_x = max(left, right - width)
         max_y = max(top, bottom - height)
         return min(max(x, left), max_x), min(max(y, top), max_y)
+
+    def _virtual_screen_bounds(self) -> tuple[int, int, int, int]:
+        if user32 is not None:
+            try:
+                user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
+                user32.GetSystemMetrics.restype = ctypes.c_int
+                left = int(user32.GetSystemMetrics(76))
+                top = int(user32.GetSystemMetrics(77))
+                width = int(user32.GetSystemMetrics(78))
+                height = int(user32.GetSystemMetrics(79))
+                if width > 0 and height > 0:
+                    return left, top, left + width, top + height
+            except Exception:
+                pass
+
+        left = int(self._window.winfo_vrootx())
+        top = int(self._window.winfo_vrooty())
+        width = max(1, int(self._window.winfo_screenwidth()))
+        height = max(1, int(self._window.winfo_screenheight()))
+        return left, top, left + width, top + height
 
     def _configure_window_style(self) -> None:
         if user32 is None:
@@ -3632,8 +3704,6 @@ class AutoKeyboardApp:
         self.monitor_events: queue.Queue[tuple[str, str]] = queue.Queue()
         self.update_events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.recaptcha_monitor = RecaptchaMonitor(self.monitor_events, excluded_pid=os.getpid())
-        self.maplestory_window_locator = MapleStoryWindowLocator(excluded_pid=os.getpid())
-        self.window_event_hook = WindowEventHook()
         self.runners: dict[str, ScriptRunner] = {}
         self.current_step: dict[str, str] = {}
         self._loading_script = False
@@ -3647,11 +3717,8 @@ class AutoKeyboardApp:
         self._recaptcha_save_after_id: str | None = None
         self._running_overlay_save_after_id: str | None = None
         self._poll_after_id: str | None = None
-        self._window_event_after_id: str | None = None
         self._update_thread: threading.Thread | None = None
-        self._running_overlay_offset = (RUNNING_OVERLAY_OFFSET_X, RUNNING_OVERLAY_OFFSET_Y)
-        self._running_overlay_window_size: tuple[int, int] | None = None
-        self._running_overlay_window_bbox: tuple[int, int, int, int] | None = None
+        self._running_overlay_position = (self.running_overlay_settings.x, self.running_overlay_settings.y)
         self._script_drag_start_y: int | None = None
         self._script_drag_start_id: str | None = None
         self._script_dragging = False
@@ -3711,9 +3778,7 @@ class AutoKeyboardApp:
         self._refresh_script_tree()
         self._select_first_script()
         self._register_hotkeys(show_dialog=False)
-        self.window_event_hook.start()
         self._poll_events()
-        self._poll_window_events()
         self._sync_running_overlay()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -4256,7 +4321,7 @@ class AutoKeyboardApp:
         overlay_frame.columnconfigure(1, weight=1)
         ttk.Checkbutton(
             overlay_frame,
-            text="顯示腳本懸浮提示",
+            text="在所有視窗顯示懸浮提示",
             variable=self.running_overlay_enabled_var,
             command=self._on_running_overlay_toggled,
         ).grid(row=0, column=0, columnspan=3, sticky="w")
@@ -4874,6 +4939,17 @@ class AutoKeyboardApp:
         self._update_toggle_button()
         self._refresh_script_call_choices()
 
+    def _refresh_script_tree_row(self, script_id: str) -> None:
+        script = self._find_script(script_id)
+        if script is None or not self.script_tree.exists(script_id):
+            return
+
+        values = (script.name, script.hotkey or "綁定", self._status_for(script.id))
+        tags = self._tags_for(script.id)
+        if self._script_dragging and script.id == self._script_drag_start_id:
+            tags = tags + ("script_dragging",)
+        self.script_tree.item(script_id, values=values, tags=tags)
+
     def _sync_script_tree_order(self, wanted_order: list[str]) -> None:
         if list(self.script_tree.get_children()) == wanted_order:
             return
@@ -5066,47 +5142,16 @@ class AutoKeyboardApp:
             self.running_overlay.hide()
             return
 
-        try:
-            bbox = self.maplestory_window_locator.find_foreground_window_bbox()
-        except Exception:
-            bbox = None
-        if bbox is None:
-            if self.running_overlay.is_interacting_or_foreground():
-                bbox = self._running_overlay_window_bbox
-            if bbox is None:
-                self._running_overlay_window_bbox = None
-                self.running_overlay.hide()
-                return
-        else:
-            self._running_overlay_window_bbox = bbox
-
-        window_size = (bbox[2] - bbox[0], bbox[3] - bbox[1])
-        if window_size != self._running_overlay_window_size:
-            self._running_overlay_window_size = window_size
-            self._running_overlay_offset = (RUNNING_OVERLAY_OFFSET_X, RUNNING_OVERLAY_OFFSET_Y)
-
-        offset_x, offset_y = self._running_overlay_offset
+        x, y = self._running_overlay_position
         self.running_overlay.show(
             text,
-            bbox[0] + offset_x,
-            bbox[1] + offset_y,
-            bounds=bbox,
+            x,
+            y,
         )
 
     def _on_running_overlay_moved(self, x: int, y: int) -> None:
-        try:
-            bbox = self.maplestory_window_locator.find_foreground_window_bbox()
-        except Exception:
-            bbox = None
-        if bbox is None:
-            bbox = self._running_overlay_window_bbox
-        if bbox is None:
-            return
-
-        self._running_overlay_window_bbox = bbox
-
-        self._running_overlay_window_size = (bbox[2] - bbox[0], bbox[3] - bbox[1])
-        self._running_overlay_offset = (x - bbox[0], y - bbox[1])
+        self._running_overlay_position = (int(x), int(y))
+        self._schedule_running_overlay_settings_save()
 
     def _running_overlay_opacity_from_ui(self) -> float:
         return clamp_running_overlay_opacity(float(self.running_overlay_opacity_var.get()) / 100)
@@ -5128,6 +5173,8 @@ class AutoKeyboardApp:
         settings = RunningOverlaySettings(
             enabled=bool(self.running_overlay_enabled_var.get()),
             opacity=self._running_overlay_opacity_from_ui(),
+            x=self._running_overlay_position[0],
+            y=self._running_overlay_position[1],
         )
         self.running_overlay_settings = settings
         try:
@@ -5139,27 +5186,6 @@ class AutoKeyboardApp:
         if status_message is not None:
             self.status_var.set(status_message)
         return True
-
-    def _poll_window_events(self) -> None:
-        if self._closing:
-            return
-
-        self._window_event_after_id = None
-        should_sync = False
-        while True:
-            try:
-                self.window_event_hook.events.get_nowait()
-            except queue.Empty:
-                break
-            should_sync = True
-
-        if should_sync:
-            self._sync_running_overlay()
-
-        self._window_event_after_id = self.root.after(
-            WINDOW_EVENT_POLL_INTERVAL_MS,
-            self._poll_window_events,
-        )
 
     def _set_update_button_enabled(self, enabled: bool) -> None:
         if not hasattr(self, "update_button"):
@@ -6687,7 +6713,8 @@ class AutoKeyboardApp:
                 break
             self._toggle_script(script_id)
 
-        script_tree_needs_refresh = False
+        changed_script_ids: set[str] = set()
+        running_state_changed = False
         while True:
             try:
                 event_type, script_id, detail = self.runtime_events.get_nowait()
@@ -6697,18 +6724,26 @@ class AutoKeyboardApp:
             if event_type == "started":
                 if self.current_step.get(script_id) != "停止中":
                     self.current_step[script_id] = "執行中"
+                running_state_changed = True
+                changed_script_ids.add(script_id)
             elif event_type == "step":
                 if self.current_step.get(script_id) != "停止中":
                     self.current_step[script_id] = detail
+                changed_script_ids.add(script_id)
             elif event_type == "error":
                 self.status_var.set(f"腳本錯誤：{detail}")
             elif event_type == "stopped":
                 self.runners.pop(script_id, None)
                 self.current_step.pop(script_id, None)
-            script_tree_needs_refresh = True
+                running_state_changed = True
+                changed_script_ids.add(script_id)
 
-        if script_tree_needs_refresh:
-            self._refresh_script_tree()
+        for script_id in changed_script_ids:
+            self._refresh_script_tree_row(script_id)
+        if running_state_changed:
+            self._update_banner()
+            self._sync_running_overlay()
+            self._update_toggle_button()
 
         while True:
             try:
@@ -6745,7 +6780,6 @@ class AutoKeyboardApp:
             self._hotkey_register_after_id,
             self._recaptcha_save_after_id,
             self._running_overlay_save_after_id,
-            self._window_event_after_id,
             self._step_drag_pulse_after_id,
         ):
             if after_id is None:
@@ -6762,7 +6796,6 @@ class AutoKeyboardApp:
 
         for runner in list(self.runners.values()):
             runner.stop()
-        self.window_event_hook.close()
         self.running_overlay.hide()
         self.recaptcha_monitor.close()
         self.hotkeys.close()

@@ -3,11 +3,12 @@ from __future__ import annotations
 import io
 import queue
 import sys
+import threading
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -62,6 +63,33 @@ class KeyResolverTests(unittest.TestCase):
         actions = [ak.KeyAction(1), ak.KeyAction(2), ak.KeyAction(1)]
 
         self.assertEqual(ak.unique_key_actions(actions), [ak.KeyAction(1), ak.KeyAction(2)])
+
+
+class WindowsKeyboardBatchTests(unittest.TestCase):
+    def test_simultaneous_key_actions_are_batched_into_single_sendinput_calls(self) -> None:
+        fake_user32 = Mock()
+        fake_user32.MapVirtualKeyW.return_value = 0
+        fake_user32.SendInput.return_value = 3
+        actions = [
+            ak.KeyAction(ord("A"), (ak.VK_CONTROL,)),
+            ak.KeyAction(ak.VK_SPACE, (ak.VK_CONTROL,)),
+        ]
+
+        with patch.object(ak, "user32", fake_user32):
+            keyboard = ak.WindowsKeyboard()
+            keyboard.key_down_many(actions)
+            keyboard.key_up_many(actions)
+
+        self.assertEqual(fake_user32.SendInput.call_count, 2)
+        down_call, up_call = fake_user32.SendInput.call_args_list
+        self.assertEqual(down_call.args[0], 3)
+        self.assertEqual(up_call.args[0], 3)
+
+        down_inputs = ak.ctypes.cast(down_call.args[1], ak.ctypes.POINTER(ak.INPUT))
+        up_inputs = ak.ctypes.cast(up_call.args[1], ak.ctypes.POINTER(ak.INPUT))
+        self.assertEqual([down_inputs[index].union.ki.wVk for index in range(3)], [ak.VK_CONTROL, ord("A"), ak.VK_SPACE])
+        self.assertEqual([up_inputs[index].union.ki.wVk for index in range(3)], [ak.VK_SPACE, ord("A"), ak.VK_CONTROL])
+        self.assertTrue(all(up_inputs[index].union.ki.dwFlags & ak.KEYEVENTF_KEYUP for index in range(3)))
 
 
 class ScriptSerializationTests(unittest.TestCase):
@@ -292,12 +320,13 @@ class ConfigPersistenceTests(unittest.TestCase):
             with patch.object(ak, "RUNNING_OVERLAY_CONFIG_PATH", settings_path):
                 self.assertEqual(ak.load_running_overlay_settings(), ak.RunningOverlaySettings())
 
-                ak.save_running_overlay_settings(ak.RunningOverlaySettings(enabled=False, opacity=0.45))
+                settings = ak.RunningOverlaySettings(enabled=False, opacity=0.45, x=320, y=180)
+                ak.save_running_overlay_settings(settings)
                 loaded = ak.load_running_overlay_settings()
                 saved_data = ak.json.loads(settings_path.read_text(encoding="utf-8"))
 
-        self.assertEqual(loaded, ak.RunningOverlaySettings(enabled=False, opacity=0.45))
-        self.assertEqual(saved_data, {"enabled": False, "opacity": 0.45})
+        self.assertEqual(loaded, settings)
+        self.assertEqual(saved_data, {"enabled": False, "opacity": 0.45, "x": 320, "y": 180})
 
     def test_ui_scale_settings_round_trip_and_clamps(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -697,6 +726,42 @@ class AutoKeyboardAppRuntimeTests(unittest.TestCase):
 
 
 class RecaptchaMonitorTests(unittest.TestCase):
+    def test_monitor_defers_capture_and_matcher_warmup_until_configured(self) -> None:
+        event_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        capture_started = threading.Event()
+        matcher_warmed = threading.Event()
+
+        class FakeCapture:
+            def __init__(self, *, excluded_pid=None) -> None:
+                capture_started.set()
+
+            def capture(self, *, only_allowed_window):
+                return None
+
+        class FakeMatcher:
+            def __init__(self, template_path) -> None:
+                pass
+
+            def warm_up(self) -> None:
+                matcher_warmed.set()
+
+        monitor = ak.RecaptchaMonitor(event_queue)
+        with (
+            patch.object(ak, "FocusedWindowCapture", FakeCapture),
+            patch.object(ak, "LieDetectionMatcher", FakeMatcher),
+        ):
+            monitor.start()
+            try:
+                self.assertEqual(event_queue.get(timeout=1), ("ready", "測謊偵測已啟動。"))
+                self.assertFalse(capture_started.wait(0.05))
+
+                monitor.set_settings(ak.RecaptchaMonitorSettings(enabled=True, recipient_name="客服"))
+                self.assertTrue(matcher_warmed.wait(1))
+            finally:
+                monitor.close()
+
+        self.assertTrue(capture_started.is_set())
+
     def test_publish_detected_queues_detected_event(self) -> None:
         event_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         monitor = ak.RecaptchaMonitor(event_queue)
